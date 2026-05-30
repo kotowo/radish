@@ -30,6 +30,79 @@ _EOT_
 }
 
 #######################################
+# Check required commands
+# Arguments:
+#   Command names
+# Returns:
+#   0: Success
+#   1: Failed
+#######################################
+check_dependencies() {
+  missing=0
+  for cmd in "$@"; do
+    if ! command -v "${cmd}" > /dev/null 2>&1; then
+      echo "Require command: ${cmd}" >&2
+      missing=1
+    fi
+  done
+
+  if [ ${missing} -ne 0 ]; then
+    return 1
+  fi
+  return 0
+}
+
+#######################################
+# Validate record type
+# Arguments:
+#   Record type
+# Returns:
+#   0: Success
+#   1: Failed
+#######################################
+validate_type() {
+  target_type=$1
+
+  case "${target_type}" in
+    nhk | radiko | lisradi)
+      return 0
+      ;;
+  esac
+
+  return 1
+}
+
+#######################################
+# Validate station ID format
+# Arguments:
+#   Record type
+#   Station ID
+# Returns:
+#   0: Success
+#   1: Failed
+#######################################
+validate_station_id() {
+  target_type=$1
+  target_station_id=$2
+
+  case "${target_type}" in
+    nhk)
+      echo "${target_station_id}" | grep -q -E '^[A-Za-z0-9]+-(r1|r2|fm)$'
+      return $?
+      ;;
+    radiko)
+      echo "${target_station_id}" | grep -q -E '^[A-Za-z0-9]+$'
+      return $?
+      ;;
+    lisradi)
+      echo "${target_station_id}" | grep -q -E '^[0-9]+$'
+      return $?
+      ;;
+  esac
+
+  return 1
+}
+#######################################
 # Show all station ID and name
 # Arguments:
 #   None
@@ -82,11 +155,16 @@ login_radiko() {
   # Login
   login_json=$(curl \
       --silent \
+      --fail \
       --request POST \
       --data-urlencode "mail=${mail}" \
       --data-urlencode "pass=${password}" \
       --output - \
       "https://radiko.jp/ap/member/webapi/member/login")
+  ret=$?
+  if [ ${ret} -ne 0 ]; then
+    return 1
+  fi
 
   # Extract login result
   radiko_session=$(echo "${login_json}" | jq -r ".radiko_session")
@@ -137,6 +215,7 @@ radiko_authorize() {
   # Authorize 1
   auth1_res=$(curl \
       --silent \
+      --fail \
       --header "X-Radiko-App: pc_html5" \
       --header "X-Radiko-App-Version: 0.0.1" \
       --header "X-Radiko-Device: pc" \
@@ -144,6 +223,10 @@ radiko_authorize() {
       --dump-header - \
       --output /dev/null \
       "https://radiko.jp/v2/api/auth1")
+  ret=$?
+  if [ ${ret} -ne 0 ]; then
+    return 1
+  fi
 
   # Get partial key
   authtoken=$(echo "${auth1_res}" | awk 'tolower($0) ~/^x-radiko-authtoken: / {print substr($0,21,length($0)-21)}')
@@ -161,6 +244,7 @@ radiko_authorize() {
   fi
   curl \
       --silent \
+      --fail \
       --header "X-Radiko-Device: pc" \
       --header "X-Radiko-User: dummy_user" \
       --header "X-Radiko-AuthToken: ${authtoken}" \
@@ -259,6 +343,7 @@ duration=0
 output=""
 login_id=""
 login_password=""
+show_station_list="0"
 while getopts t:s:d:o:i:p:l option; do
   case "${option}" in
     t)
@@ -280,8 +365,7 @@ while getopts t:s:d:o:i:p:l option; do
       login_password="${OPTARG}"
       ;;
     l)
-      show_all_stations
-      exit 0
+      show_station_list="1"
       ;;
     \?)
       show_usage
@@ -289,21 +373,39 @@ while getopts t:s:d:o:i:p:l option; do
       ;;
   esac
 done
+# Show station list
+if [ "${show_station_list}" = "1" ]; then
+  check_dependencies curl jq xmllint awk cut
+  ret=$?
+  if [ ${ret} -ne 0 ]; then
+    exit 1
+  fi
+  show_all_stations
+  exit 0
+fi
 
 # Set value from ENV
 if [ "${type}" = "radiko" ]; then
-  if [ -z "${login_id}" ]; then
-    env | grep -q -E "^RADIKO_MAIL="
-    ret=$?
-    if [ ${ret} -eq 0 ]; then
-      login_id="${RADIKO_MAIL}"
-    fi
+  if [ -z "${login_id}" ] && [ -n "${RADIKO_MAIL-}" ]; then
+    login_id="${RADIKO_MAIL}"
   fi
-  if [ -z "${login_password}" ]; then
-    env | grep -q -E "^RADIKO_PASSWORD="
-    ret=$?
-    if [ ${ret} -eq 0 ]; then
-      login_password="${RADIKO_PASSWORD}"
+  if [ -z "${login_password}" ] && [ -n "${RADIKO_PASSWORD-}" ]; then
+    login_password="${RADIKO_PASSWORD}"
+  fi
+  if [ -n "${login_id}" ] && [ -z "${login_password}" ]; then
+    if [ -t 0 ]; then
+      if ! command -v stty > /dev/null 2>&1; then
+        echo "Require command: stty" >&2
+        exit 1
+      fi
+      printf "radiko password: " >&2
+      stty -echo
+      IFS= read -r login_password
+      stty echo
+      printf "\n" >&2
+    else
+      echo "Require radiko password via RADIKO_PASSWORD or -p option" >&2
+      exit 1
     fi
   fi
 fi
@@ -312,6 +414,12 @@ fi
 if [ -z "${type}" ]; then
   # -t value is empty
   echo "Require \"Type\"" >&2
+  exit 1
+fi
+validate_type "${type}"
+ret=$?
+if [ ${ret} -ne 0 ]; then
+  echo "Invalid \"Type\" (nhk|radiko|lisradi)" >&2
   exit 1
 fi
 echo "${duration}" | grep -q -E "^[0-9]+$"
@@ -324,6 +432,19 @@ fi
 if [ -z "${station_id}" ]; then
   # -s value is empty
   echo "Require \"Station ID\"" >&2
+  exit 1
+fi
+validate_station_id "${type}" "${station_id}"
+ret=$?
+if [ ${ret} -ne 0 ]; then
+  echo "Invalid \"Station ID\" format for type=${type}" >&2
+  exit 1
+fi
+
+# Check dependencies
+check_dependencies curl jq xmllint awk cut sed dd base64 ffmpeg
+ret=$?
+if [ ${ret} -ne 0 ]; then
   exit 1
 fi
 
